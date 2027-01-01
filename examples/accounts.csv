@@ -1,0 +1,4 @@
+source_user,source_password,destination_user,destination_password,destination_folder
+john@old.example,,john@new.example,,
+sales@old.example,,archive@new.example,,old/sales
+support@old.example,,archive@new.example,,old/support

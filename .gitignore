@@ -1,9 +1,15 @@
-# Arquivos de configuração com credenciais reais — nunca commitar
-accounts.conf
-
-# Logs gerados pelo imapsync
+# real configuration, account lists and state hold passwords and personal data
+/config.ini
+/accounts.csv
+accounts*.csv
+!examples/accounts.csv
+*.tmp
+state/
+data/
 log/
-
-# Editor e arquivos locais
+__pycache__/
+*.egg-info/
+build/
+dist/
+.venv/
 .vscode/
-lambda_s3_ingestion_log
