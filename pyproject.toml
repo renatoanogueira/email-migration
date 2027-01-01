@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "email-migration"
+version = "1.0.0"
+description = "Migrate mailboxes between IMAP servers, with audit trail and verification"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Renato Alves Nogueira" }]
+dependencies = []
+
+[project.scripts]
+email-migration = "email_migration.cli:main"
+
+[tool.setuptools]
+packages = ["email_migration"]

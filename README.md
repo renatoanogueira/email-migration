@@ -7,406 +7,382 @@
 
 ## English
 
-### imap-migrate
+### Email Migration
 
-Bash scripts for migrating emails between IMAP servers using [imapsync](https://imapsync.lamiral.info/).
+Command-line tool that moves mailboxes from one mail server to another over IMAP, with an audit trail and message-by-message verification. [imapsync](https://imapsync.lamiral.info/) is the copy engine. It never deletes messages.
 
-Two patterns are available, each in its own folder:
+| Scenario | How |
+|---|---|
+| One to one | one line per mailbox |
+| Many to one | same destination, a different `destination_folder` per line |
+| One to many | same source on several lines |
+| Domain change | source and destination addresses are independent |
+| cPanel to cPanel | `profile = cpanel` on both sides |
+| cPanel to SmarterMail | special folders are renamed, login uses `LOGIN` |
+| Generic IMAP | `profile = generic` |
 
-| Folder | Pattern | When to use |
-|---|---|---|
-| `many-to-one/` | N accounts → 1 destination account | Consolidate multiple mailboxes into one |
-| `one-to-one/` | 1 account → 1 account | Migrate a full domain to a new server |
+Providers that only accept OAuth, such as Google Workspace and Microsoft 365, are not covered.
 
 ---
 
 #### Prerequisites
 
-[imapsync](https://imapsync.lamiral.info/) installed and available on `PATH`.
+- Docker, **or** Python 3.9+ with `pipx` and [imapsync](https://imapsync.lamiral.info/#install) on `PATH`
+- The destination mailboxes already created
+- Network access to both IMAP servers
+
+---
+
+#### Installation
 
 ```bash
-# macOS
-brew install imapsync
+git clone https://github.com/renatoanogueira/email-migration.git
+cd email-migration
+```
 
-# Ubuntu / Debian
-sudo apt install imapsync
+**Docker** (everything included):
 
-# Verify
-imapsync --version
+```bash
+docker build -t email-migration .
+
+mkdir ~/migration && cp examples/config.ini examples/accounts.csv ~/migration/
+cd ~/migration && chmod 600 accounts.csv
+
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" email-migration check
+```
+
+The folder mounted on `/data` keeps the configuration, state and logs after the container exits. Replace `check` with any other command. A server close to both mail servers is faster than a laptop and stores nothing locally.
+
+**pipx** (uses the `imapsync` of the machine):
+
+```bash
+pipx install .
+email-migration --help
 ```
 
 ---
 
-#### many-to-one — N accounts → 1 destination
-
-All source accounts are copied as **subfolders** inside a single destination account.
-
-```
-Source                         Destination (single account)
-──────────────────             ──────────────────────────────
-john@company.com       ──→     INBOX/company/john/
-sales@company.com      ──→     INBOX/company/sales/
-support@company.com    ──→     INBOX/company/support/
-```
-
-**Setup**
+#### Usage
 
 ```bash
-cd many-to-one/
-cp accounts.conf.example accounts.conf
+email-migration check      # logins, passwords, quota
+email-migration plan       # which folder goes where
+email-migration dry-run    # simulate
+email-migration run        # copy
+email-migration verify     # compare message by message
 ```
 
-Edit `accounts.conf`:
+| Command | What it does |
+|---|---|
+| `check` | tests both logins, quota and missing passwords |
+| `plan` | shows the folder mapping |
+| `dry-run` | simulates the copy |
+| `run` | copies the mailboxes; an interrupted run resumes when started again |
+| `verify` | compares source and destination by `Message-Id` and `Date` |
+| `repair` | appends what `verify` reports as missing, such as identical copies of a message (`--dry` to preview) |
+| `status` | done, pending and failed |
+| `passwords generate-destination` | creates a random password for each destination mailbox |
+| `passwords change-source` | changes source passwords on cPanel |
+| `clean` | erases the passwords of verified accounts from `accounts.csv` |
 
-```bash
-SRC_HOST="source-hostname-or-ip"
-SRC_PORT="143"                        # 143 = STARTTLS | 993 = SSL
+Options: `-c config.ini`, `-a accounts.csv`, `--only USER` (repeatable), `--json`. `run` also takes `--jobs N` and `--all` (incremental pass over accounts already copied). Exit codes: `0` ok, `1` at least one account failed, `2` usage or configuration error.
 
-DST_HOST="imap.your-provider.com"
-DST_PORT="993"
-DST_USER="destination@yourdomain.com"
-DST_PASS="destination-account-password"
+---
 
-ACCOUNTS=(
-  "john@company.com|PASSWORD1|company.john"
-  "sales@company.com|PASSWORD2|company.sales"
-)
+#### Configuration
+
+`config.ini`:
+
+```ini
+[source]
+host = imap.old.example
+port = 993
+profile = cpanel
+
+[destination]
+host = imap.new.example
+port = 993
+profile = generic
+
+[options]
+jobs = 4
+state_dir = state
 ```
 
-> The `destination_folder` field uses a **dot** to create hierarchy:
-> `"company.john"` → `INBOX/company/john/`
+| Key | Meaning |
+|---|---|
+| `port`, `security` | `993` with `ssl` or `143` with `starttls` |
+| `profile` | `generic`, `cpanel` or `smartermail` |
+| `verify_tls` | `yes` by default; `no` only for an invalid certificate you trust |
+| `cpanel_user` | cPanel account, to change passwords through WHM |
+| `jobs` | destination mailboxes copied in parallel (lines sharing one run in sequence) |
 
-**Run**
+`accounts.csv` (mode `600`; `destination_folder` uses `/` for levels):
 
-```bash
-./migrate_emails.sh --dry-run   # simulate without changing anything
-./migrate_emails.sh             # run the migration
+```csv
+source_user,source_password,destination_user,destination_password,destination_folder
+john@old.example,,john@new.example,,
+sales@old.example,,archive@new.example,,old/sales
+support@old.example,,archive@new.example,,old/support
 ```
 
 ---
 
-#### one-to-one — 1 account → 1 account
+#### Passwords
 
-Each source account is migrated directly to its destination account, **replicating the folder structure** exactly as it exists on the source.
+The tool needs the password of **both** mailboxes of each line.
 
-```
-Source                           Destination
-────────────────────             ──────────────────────────────
-john@old-company.com  ──→        john@new-company.com
-  INBOX/Sent                       INBOX/Sent        (identical)
-  INBOX/Projects                   INBOX/Projects    (identical)
-  INBOX/Spam                       INBOX/Spam        (identical)
-```
-
-**Setup**
+- **Destination:** run `passwords generate-destination` before creating the mailboxes and use the generated values, or write the ones you set.
+- **Source on cPanel:** `passwords change-source` sets a new password, only after the destination login works. Users lose access with the old one.
+- **Any other source:** write the current password in `accounts.csv`, or change it by hand and write the new one.
 
 ```bash
-cd one-to-one/
-cp accounts.conf.example accounts.conf
+export CPANEL_URL=https://server.example:2083 CPANEL_USER=account
+read -rs CPANEL_TOKEN && export CPANEL_TOKEN
+email-migration passwords change-source --yes
 ```
 
-Edit `accounts.conf`:
-
-```bash
-SRC_HOST="source-hostname-or-ip"
-SRC_PORT="143"                        # 143 = STARTTLS | 993 = SSL
-
-DST_HOST="imap.your-provider.com"
-DST_PORT="993"
-
-ACCOUNTS=(
-  "john@old.com|SRC_PASSWORD1|john@new.com|DST_PASSWORD1"
-  "sales@old.com|SRC_PASSWORD2|sales@new.com|DST_PASSWORD2"
-)
-```
-
-**Run**
-
-```bash
-./migrate_emails.sh --dry-run   # simulate without changing anything
-./migrate_emails.sh             # run the migration
-```
+With Docker, add `-e CPANEL_URL -e CPANEL_USER -e CPANEL_TOKEN`. For a reseller account use `WHM_URL`, `WHM_USER`, `WHM_TOKEN` and set `cpanel_user`.
 
 ---
 
-#### Terminal output
+#### Audit and logs
 
-Both scripts produce structured visual output:
+| File in `state/` | Content |
+|---|---|
+| `state.json` | current status of each account |
+| `audit.jsonl` | one line per event, with timestamp |
+| `logs/` | full `imapsync` log of each account |
 
-```
-══════════════════════════════════════════════════════════
-  IMAP MIGRATION  2024-01-15 10:30:00
-══════════════════════════════════════════════════════════
-
-  Source : mail.old.com:143  (STARTTLS)
-  Dest   : imap.new.com:993  (SSL)
-  Accounts: 3 to migrate
-
-──────────────────────────────────────────────────────────
-  [ 1/3 ]  john@old.com
-  Dest     john@new.com
-  Start    10:30:01
-  Log      ./log/imapsync/john_old.com.log
-──────────────────────────────────────────────────────────
-
-  ... imapsync output ...
-
-──────────────────────────────────────────────────────────
-  ✔  Done  john@old.com  in 2m 34s
-──────────────────────────────────────────────────────────
-
-══════════════════════════════════════════════════════════
-  MIGRATION SUMMARY  total time: 7m 12s
-══════════════════════════════════════════════════════════
-
-  ✔  Success (2)
-     •  john@old.com  →  john@new.com  (2m 34s)
-     •  sales@old.com  →  sales@new.com  (3m 01s)
-
-  ✘  Failed (1)
-     •  support@old.com  →  support@new.com  (log: ...)
-
-  Total  :  3 account(s)  |  2 OK  |  1 failure(s)
-  Logs   :  ./log/imapsync/
-```
-
-Colors are automatically disabled when output is redirected to a file.
+Status: `pending`, `running` (or interrupted), `error`, `copied`, `verified`. Passwords are never written to these files.
 
 ---
 
 #### Security
 
-- `accounts.conf` is listed in `.gitignore` and **must never be committed**
-- Only `accounts.conf.example` files (with no real credentials) are versioned
-- Passwords are passed directly to `imapsync` and are not exposed in log files
+- `accounts.csv` holds real passwords: keep it out of the repository and run `clean` when done.
+- Passwords reach `imapsync` through temporary files with mode `600`, never as arguments.
+- TLS certificates and host names are verified by default.
+- Logs contain addresses, folder names and message headers: treat them as personal data.
 
 ---
 
-#### Logs
+#### Known limitations
 
-Each run generates one log file per account under `log/imapsync/`:
+- Passwords with non-ASCII characters are not accepted.
+- Folder names containing `=` are not supported.
+- Messages are identified by `Message-Id` and `Date`.
+- The automated tests run against Dovecot. The `smartermail` profile comes from real migrations but is not covered by them, and the cPanel API is tested only with simulated responses.
 
-```
-many-to-one/log/imapsync/company.john.log
-many-to-one/log/imapsync/company.sales.log
-one-to-one/log/imapsync/john_old.com.log
+---
+
+#### Running with an AI agent
+
+Point the agent to [AGENTS.md](AGENTS.md): it lists the order of the commands and what needs your approval.
+
+---
+
+#### Tests
+
+```bash
+python3 -m unittest discover -s tests   # unit tests
+bash tests/e2e/run.sh                   # end to end, two throwaway IMAP servers (Docker and openssl)
 ```
 
 ---
 
-#### imapsync flags
+#### License
 
-Both scripts use the following flags by default:
-
-| Flag | Effect |
-|---|---|
-| `--nofoldersizes` | Faster — skips folder size calculation |
-| `--delete2duplicates` | Removes duplicates in the destination account |
-| `--skipcrossduplicates` | Avoids duplicates across different folders |
-| `--useheader Message-Id` | Uses `Message-Id` header to detect duplicates |
-
-To adjust, edit the `COMMON_FLAGS` / `BASE_FLAGS` array in `migrate_emails.sh`.
+[Apache License 2.0](LICENSE). See [NOTICE](NOTICE).
 
 ---
 
 ## Português
 
-### imap-migrate
+### Email Migration
 
-Scripts Bash para migração de e-mails entre servidores IMAP usando [imapsync](https://imapsync.lamiral.info/).
+Ferramenta de linha de comando que migra caixas de e-mail de um servidor para outro por IMAP, com trilha de auditoria e conferência mensagem a mensagem. O [imapsync](https://imapsync.lamiral.info/) é o motor de cópia. Ela nunca apaga mensagens.
 
-Dois padrões disponíveis, cada um em sua própria pasta:
+| Cenário | Como |
+|---|---|
+| Um para um | uma linha por caixa |
+| Muitos para um | mesmo destino, um `destination_folder` diferente por linha |
+| Um para muitos | mesma origem em várias linhas |
+| Troca de domínio | os endereços de origem e destino são independentes |
+| cPanel para cPanel | `profile = cpanel` nos dois lados |
+| cPanel para SmarterMail | pastas especiais são renomeadas, login por `LOGIN` |
+| IMAP genérico | `profile = generic` |
 
-| Pasta | Padrão | Quando usar |
-|---|---|---|
-| `many-to-one/` | N contas → 1 conta destino | Consolidar várias caixas em uma só |
-| `one-to-one/` | 1 conta → 1 conta | Migrar domínio inteiro para novo servidor |
-
----
-
-#### Pré-requisito
-
-[imapsync](https://imapsync.lamiral.info/) instalado e disponível no `PATH`.
-
-```bash
-# macOS
-brew install imapsync
-
-# Ubuntu / Debian
-sudo apt install imapsync
-
-# Verificar
-imapsync --version
-```
+Provedores que só aceitam OAuth, como Google Workspace e Microsoft 365, não são atendidos.
 
 ---
 
-#### many-to-one — N contas → 1 destino
+#### Pré-requisitos
 
-Todas as contas de origem são copiadas como **subpastas** dentro de uma única conta destino.
+- Docker, **ou** Python 3.9+ com `pipx` e o [imapsync](https://imapsync.lamiral.info/#install) no `PATH`
+- As caixas de destino já criadas
+- Acesso de rede aos dois servidores IMAP
 
-```
-Origem                         Destino (conta única)
-──────────────────             ──────────────────────────────
-joao@empresa.com       ──→     INBOX/empresa/joao/
-vendas@empresa.com     ──→     INBOX/empresa/vendas/
-suporte@empresa.com    ──→     INBOX/empresa/suporte/
-```
+---
 
-**Configuração**
+#### Instalação
 
 ```bash
-cd many-to-one/
-cp accounts.conf.example accounts.conf
+git clone https://github.com/renatoanogueira/email-migration.git
+cd email-migration
 ```
 
-Edite `accounts.conf`:
+**Docker** (já vem tudo dentro):
 
 ```bash
-SRC_HOST="ip-ou-hostname-de-origem"
-SRC_PORT="143"                        # 143 = STARTTLS | 993 = SSL
+docker build -t email-migration .
 
-DST_HOST="imap.seu-provedor.com"
-DST_PORT="993"
-DST_USER="conta-destino@dominio.com"
-DST_PASS="senha-da-conta-destino"
+mkdir ~/migration && cp examples/config.ini examples/accounts.csv ~/migration/
+cd ~/migration && chmod 600 accounts.csv
 
-ACCOUNTS=(
-  "joao@empresa.com|SENHA1|empresa.joao"
-  "vendas@empresa.com|SENHA2|empresa.vendas"
-)
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/data" email-migration check
 ```
 
-> O campo `pasta_destino` usa **ponto** para criar hierarquia:
-> `"empresa.joao"` → `INBOX/empresa/joao/`
+A pasta montada em `/data` guarda a configuração, o estado e os logs depois que o container termina. Troque `check` por qualquer outro comando. Um servidor próximo dos dois servidores de e-mail é mais rápido que um notebook e não guarda nada na sua máquina.
 
-**Execução**
+**pipx** (usa o `imapsync` da máquina):
 
 ```bash
-./migrate_emails.sh --dry-run   # simula sem alterar nada
-./migrate_emails.sh             # executa a migração
+pipx install .
+email-migration --help
 ```
 
 ---
 
-#### one-to-one — 1 conta → 1 conta
-
-Cada conta de origem é migrada diretamente para sua conta destino, **replicando a estrutura de pastas** exatamente como está na origem.
-
-```
-Origem                           Destino
-────────────────────             ──────────────────────────────
-joao@empresa-antiga.com ──→      joao@empresa-nova.com
-  INBOX/Enviados                   INBOX/Enviados      (idêntico)
-  INBOX/Projetos                   INBOX/Projetos      (idêntico)
-  INBOX/Spam                       INBOX/Spam          (idêntico)
-```
-
-**Configuração**
+#### Uso
 
 ```bash
-cd one-to-one/
-cp accounts.conf.example accounts.conf
+email-migration check      # logins, senhas, cota
+email-migration plan       # que pasta vai para onde
+email-migration dry-run    # simula
+email-migration run        # copia
+email-migration verify     # compara mensagem a mensagem
 ```
 
-Edite `accounts.conf`:
+| Comando | O que faz |
+|---|---|
+| `check` | testa os dois logins, a cota e as senhas que faltam |
+| `plan` | mostra o mapeamento de pastas |
+| `dry-run` | simula a cópia |
+| `run` | copia as caixas; uma execução interrompida retoma ao rodar de novo |
+| `verify` | compara origem e destino por `Message-Id` e `Date` |
+| `repair` | acrescenta o que o `verify` apontou como faltando, como cópias idênticas de uma mensagem (`--dry` para prever) |
+| `status` | o que foi feito, está pendente ou falhou |
+| `passwords generate-destination` | cria uma senha aleatória para cada caixa de destino |
+| `passwords change-source` | troca as senhas de origem no cPanel |
+| `clean` | apaga do `accounts.csv` as senhas das contas conferidas |
 
-```bash
-SRC_HOST="ip-ou-hostname-de-origem"
-SRC_PORT="143"                        # 143 = STARTTLS | 993 = SSL
+Opções: `-c config.ini`, `-a accounts.csv`, `--only USUARIO` (repetível), `--json`. O `run` aceita ainda `--jobs N` e `--all` (passada incremental nas contas já copiadas). Códigos de saída: `0` ok, `1` alguma conta falhou, `2` erro de uso ou de configuração.
 
-DST_HOST="imap.seu-provedor.com"
-DST_PORT="993"
+---
 
-ACCOUNTS=(
-  "joao@antiga.com|SENHA_SRC1|joao@nova.com|SENHA_DST1"
-  "vendas@antiga.com|SENHA_SRC2|vendas@nova.com|SENHA_DST2"
-)
+#### Configuração
+
+`config.ini`:
+
+```ini
+[source]
+host = imap.old.example
+port = 993
+profile = cpanel
+
+[destination]
+host = imap.new.example
+port = 993
+profile = generic
+
+[options]
+jobs = 4
+state_dir = state
 ```
 
-**Execução**
+| Chave | Significado |
+|---|---|
+| `port`, `security` | `993` com `ssl` ou `143` com `starttls` |
+| `profile` | `generic`, `cpanel` ou `smartermail` |
+| `verify_tls` | `yes` por padrão; `no` só para certificado inválido em que você confia |
+| `cpanel_user` | conta cPanel, para trocar senhas pelo WHM |
+| `jobs` | caixas de destino copiadas em paralelo (linhas da mesma caixa rodam em sequência) |
 
-```bash
-./migrate_emails.sh --dry-run   # simula sem alterar nada
-./migrate_emails.sh             # executa a migração
+`accounts.csv` (modo `600`; `destination_folder` usa `/` para os níveis):
+
+```csv
+source_user,source_password,destination_user,destination_password,destination_folder
+john@old.example,,john@new.example,,
+sales@old.example,,archive@new.example,,old/sales
+support@old.example,,archive@new.example,,old/support
 ```
 
 ---
 
-#### Output no terminal
+#### Senhas
 
-Ambos os scripts produzem saída visual estruturada:
+A ferramenta precisa da senha das **duas** caixas de cada linha.
 
-```
-══════════════════════════════════════════════════════════
-  MIGRAÇÃO IMAP  2024-01-15 10:30:00
-══════════════════════════════════════════════════════════
+- **Destino:** rode `passwords generate-destination` antes de criar as caixas e use os valores gerados, ou escreva as senhas que você definiu.
+- **Origem em cPanel:** `passwords change-source` define uma senha nova, só depois de o login no destino funcionar. O usuário perde o acesso com a antiga.
+- **Outra origem:** escreva a senha atual no `accounts.csv`, ou troque à mão e escreva a nova.
 
-  Origem : mail.antiga.com:143  (STARTTLS)
-  Destino: imap.nova.com:993  (SSL)
-  Contas : 3 para migrar
-
-──────────────────────────────────────────────────────────
-  [ 1/3 ]  joao@antiga.com
-  Destino  joao@nova.com
-  Início   10:30:01
-  Log      ./log/imapsync/joao_antiga.com.log
-──────────────────────────────────────────────────────────
-
-  ... saída do imapsync ...
-
-──────────────────────────────────────────────────────────
-  ✔  Concluído  joao@antiga.com  em 2m 34s
-──────────────────────────────────────────────────────────
-
-══════════════════════════════════════════════════════════
-  RESUMO DA MIGRAÇÃO  duração total: 7m 12s
-══════════════════════════════════════════════════════════
-
-  ✔  Sucesso (2)
-     •  joao@antiga.com  →  joao@nova.com  (2m 34s)
-     •  vendas@antiga.com  →  vendas@nova.com  (3m 01s)
-
-  ✘  Falhas (1)
-     •  suporte@antiga.com  →  suporte@nova.com  (log: ...)
-
-  Total  :  3 par(es)  |  2 OK  |  1 falha(s)
-  Logs   :  ./log/imapsync/
+```bash
+export CPANEL_URL=https://server.example:2083 CPANEL_USER=account
+read -rs CPANEL_TOKEN && export CPANEL_TOKEN
+email-migration passwords change-source --yes
 ```
 
-As cores são desativadas automaticamente quando a saída é redirecionada para arquivo.
+No Docker, acrescente `-e CPANEL_URL -e CPANEL_USER -e CPANEL_TOKEN`. Para revenda, use `WHM_URL`, `WHM_USER`, `WHM_TOKEN` e preencha `cpanel_user`.
+
+---
+
+#### Auditoria e logs
+
+| Arquivo em `state/` | Conteúdo |
+|---|---|
+| `state.json` | situação atual de cada conta |
+| `audit.jsonl` | uma linha por evento, com data e hora |
+| `logs/` | log completo do `imapsync` de cada conta |
+
+Situações: `pending`, `running` (ou interrompida), `error`, `copied`, `verified`. Senhas nunca são gravadas nesses arquivos.
 
 ---
 
 #### Segurança
 
-- `accounts.conf` está no `.gitignore` e **nunca deve ser commitado**
-- Apenas os arquivos `accounts.conf.example` (sem credenciais reais) são versionados
-- As senhas são passadas diretamente ao `imapsync` e não ficam expostas nos logs
+- `accounts.csv` guarda senhas reais: deixe fora do repositório e rode `clean` ao terminar.
+- As senhas chegam ao `imapsync` por arquivos temporários modo `600`, nunca como argumento.
+- Certificado TLS e nome do servidor são verificados por padrão.
+- Os logs têm endereços, nomes de pastas e cabeçalhos: trate como dado pessoal.
 
 ---
 
-#### Logs
+#### Limitações conhecidas
 
-Cada execução gera um arquivo de log por conta em `log/imapsync/`:
+- Senhas com caracteres fora do ASCII não são aceitas.
+- Nomes de pasta com `=` não são suportados.
+- As mensagens são identificadas por `Message-Id` e `Date`.
+- Os testes automáticos rodam contra Dovecot. O perfil `smartermail` vem de migrações reais, mas não é coberto por eles, e a API do cPanel só é testada com respostas simuladas.
 
-```
-many-to-one/log/imapsync/empresa.joao.log
-many-to-one/log/imapsync/empresa.vendas.log
-one-to-one/log/imapsync/joao_antiga.com.log
+---
+
+#### Rodando com um agente de IA
+
+Aponte o agente para o [AGENTS.md](AGENTS.md): ele traz a ordem dos comandos e o que precisa da sua aprovação.
+
+---
+
+#### Testes
+
+```bash
+python3 -m unittest discover -s tests   # testes unitários
+bash tests/e2e/run.sh                   # ponta a ponta, dois servidores IMAP descartáveis (Docker e openssl)
 ```
 
 ---
 
-#### Flags do imapsync
+#### Licença
 
-Ambos os scripts usam por padrão:
-
-| Flag | Efeito |
-|---|---|
-| `--nofoldersizes` | Mais rápido — não calcula tamanho das pastas |
-| `--delete2duplicates` | Remove duplicatas na conta destino |
-| `--skipcrossduplicates` | Evita duplicatas entre pastas diferentes |
-| `--useheader Message-Id` | Usa o `Message-Id` para detectar duplicatas |
-
-Para ajustar, edite o array `COMMON_FLAGS` / `BASE_FLAGS` em `migrate_emails.sh`.
+[Apache License 2.0](LICENSE). Veja o [NOTICE](NOTICE).
