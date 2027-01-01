@@ -36,6 +36,7 @@ box("ana", {
               message("dup", "7 Jan", "same id A"), message("dup", "8 Jan", "same id B"),
               message("twin", "9 Jan", "twin"), message("twin", "9 Jan", "twin")],
     "INBOX.Sent": [message("s1", "5 Jan", "sent")],
+    "INBOX.Sent Items": [message("s1", "5 Jan", "sent"), message("s2", "6 Jan", "outlook sent")],
     "INBOX.Trash": [message("t1", "5 Jan", "trash")],
     "INBOX.spam": [message("j1", "5 Jan", "junk")],
     "INBOX.Orçamento & Cia": [message("o1", "5 Jan", "accent")],

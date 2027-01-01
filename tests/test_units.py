@@ -106,10 +106,25 @@ class Rotation(unittest.TestCase):
         self.assertEqual(seen, [self.account.source_password])
         self.assertTrue(self.state.get(self.account.key)["source_password_changed"])
 
-    def test_restored_when_the_api_fails(self):
+    def test_restored_only_when_the_old_password_still_works(self):
         self.api.set_password.side_effect = OSError("down")
-        self.assertEqual(self.rotate(True, False), 1)
+        self.assertEqual(self.rotate(True, False, True), 1)
         self.assertEqual(load_accounts(self.path)[0].source_password, "old")
+
+    def test_new_password_kept_when_the_outcome_is_unknown(self):
+        self.api.set_password.side_effect = OSError("timeout")
+        self.assertEqual(self.rotate(True, False, False), 1)
+        self.assertNotEqual(load_accounts(self.path)[0].source_password, "old")
+        with open(self.state.audit_path) as audit:
+            text = audit.read()
+        self.assertIn("uncertain", text)
+        self.assertNotIn(self.account.source_password, text)
+
+    def test_changes_again_after_clean(self):
+        self.state.update(self.account.key, "x", source_password_changed=True)
+        self.account.source_password = ""
+        self.assertEqual(self.rotate(True, True), 0)
+        self.api.set_password.assert_called_once()
 
 
 if __name__ == "__main__":

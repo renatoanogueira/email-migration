@@ -115,7 +115,7 @@ state_dir = state
 | `profile` | `generic`, `cpanel` or `smartermail` |
 | `verify_tls` | `yes` by default; `no` only for an invalid certificate you trust |
 | `cpanel_user` | cPanel account, to change passwords through WHM |
-| `jobs` | mailboxes copied in parallel |
+| `jobs` | destination mailboxes copied in parallel (lines sharing one run in sequence) |
 
 `accounts.csv` (mode `600`; `destination_folder` uses `/` for levels):
 
@@ -307,7 +307,7 @@ state_dir = state
 | `profile` | `generic`, `cpanel` ou `smartermail` |
 | `verify_tls` | `yes` por padrão; `no` só para certificado inválido em que você confia |
 | `cpanel_user` | conta cPanel, para trocar senhas pelo WHM |
-| `jobs` | caixas copiadas em paralelo |
+| `jobs` | caixas de destino copiadas em paralelo (linhas da mesma caixa rodam em sequência) |
 
 `accounts.csv` (modo `600`; `destination_folder` usa `/` para os níveis):
 

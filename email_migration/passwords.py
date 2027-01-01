@@ -90,6 +90,11 @@ def can_login(server, user, password):
         return False
 
 
+def record(state, rows, event):
+    for account in rows:
+        state.update(account.key, event)
+
+
 def rotate_source(config, path, accounts, state, api, selected, echo=print):
     """Set a new password on each source mailbox, only after its destination login works.
 
@@ -103,10 +108,11 @@ def rotate_source(config, path, accounts, state, api, selected, echo=print):
             users.append(account.source_user)
     for user in users:
         rows = [a for a in accounts if a.source_user == user]
-        if any(state.get(a.key).get("source_password_changed") for a in rows):
+        if any(state.get(a.key).get("source_password_changed") and a.source_password for a in rows):
             echo("%s: already changed, skipped" % user)
             continue
         if not all(can_login(config.destination, a.destination_user, a.destination_password) for a in rows):
+            record(state, rows, "source password not changed: destination login fails")
             echo("%s: destination login fails, source password NOT changed" % user)
             failures += 1
             continue
@@ -115,6 +121,7 @@ def rotate_source(config, path, accounts, state, api, selected, echo=print):
         for account in rows:
             account.source_password = new
         save_accounts(path, accounts)
+        record(state, rows, "source password change requested")
         error = None
         try:
             api.set_password(user, new)
@@ -126,11 +133,15 @@ def rotate_source(config, path, accounts, state, api, selected, echo=print):
             echo("%s: source password changed" % user)
             continue
         failures += 1
-        if error:
+        # restore the old password only when it is proven to still work
+        if previous[0] and can_login(config.source, user, previous[0]):
             for account, old in zip(rows, previous):
                 account.source_password = old
             save_accounts(path, accounts)
-            echo("%s: not changed: %s" % (user, error))
+            record(state, rows, "source password not changed")
+            echo("%s: not changed%s" % (user, ": " + error if error else ""))
         else:
-            echo("%s: API accepted but the new password does not log in; it is kept in the CSV" % user)
+            record(state, rows, "source password change uncertain")
+            echo("%s: UNCERTAIN, neither login could be confirmed; the new password is kept in the CSV%s"
+                 % (user, " (%s)" % error if error else ""))
     return failures

@@ -164,12 +164,15 @@ grep -q "INBOX.Sent -> Sent Items" out.txt || fail "no Sent mapping"
 grep -q "INBOX.spam -> Junk E-Mail" out.txt || fail "no spam mapping"
 expect 0 run -c smarter.ini -a smarter.csv
 expect 1 verify -c smarter.ini -a smarter.csv
-grep -q "missing=1 " out.txt || fail "smartermail profile: expected only the twin to be missing"
+grep -q "missing=2 " out.txt || fail "smartermail profile: expected only the two identical copies"
 expect 0 repair -c smarter.ini -a smarter.csv
+expect 0 verify -c smarter.ini -a smarter.csv
+expect 0 run --all -c smarter.ini -a smarter.csv
+grep -q 'transferred=0' out.txt || fail "merged folders were copied again"
 expect 0 verify -c smarter.ini -a smarter.csv
 echo "== back to a cPanel layout, into a subfolder"
 expect 0 run -c back.ini -a back.csv
-expect 1 verify -c back.ini -a back.csv; grep -q "missing=1 extra=0" out.txt || fail "expected only the twin"
+expect 1 verify -c back.ini -a back.csv; grep -q "missing=2 extra=0" out.txt || fail "expected only the two identical copies"
 expect 0 repair -c back.ini -a back.csv
 expect 0 verify -c back.ini -a back.csv
 
@@ -187,6 +190,37 @@ expect 0 status -c big.ini -a big.csv; grep -q " running " out.txt || fail "the 
 expect 0 run -c big.ini -a big.csv
 expect 0 verify -c big.ini -a big.csv
 grep -q "source=6000 destination=6000 missing=0 extra=0" out.txt || fail "resume lost or duplicated messages"
+
+echo "== docker stop, SIGINT and SIGTERM leave no imapsync and no password file"
+for how in stop INT TERM; do
+  docker exec emig-b /dovecot/bin/doveadm expunge -u big@b.test mailbox INBOX all
+  docker rm -f emig-run >/dev/null 2>&1 || true
+  # a shell is PID 1 so the signal can be sent to the tool alone and the container inspected afterwards
+  docker run -d --name emig-run --network "$NET" --user "$(id -u):$(id -g)" -e SSL_CERT_FILE=/data/ca.crt \
+    -v "$WORK:/data" --entrypoint sh "$IMAGE" -c 'sleep 600' >/dev/null
+  docker exec -d emig-run sh -c 'python3 -m email_migration run --all -c big.ini -a big.csv > sig.txt 2>&1; echo $? > /tmp/rc'
+  sleep 2
+  docker exec emig-run pgrep -f "[i]map[s]ync --host1" >/dev/null || fail "$how: copy did not start"
+  if [ "$how" = stop ]; then
+    docker rm -f emig-run >/dev/null
+    docker run -d --name emig-run --network "$NET" --user "$(id -u):$(id -g)" -e SSL_CERT_FILE=/data/ca.crt \
+      -v "$WORK:/data" "$IMAGE" run --all -c big.ini -a big.csv >/dev/null
+    sleep 3
+    start=$(date +%s); docker stop -t 60 emig-run >/dev/null; took=$(( $(date +%s) - start ))
+    [ "$took" -lt 45 ] || fail "docker stop took ${took}s"
+    docker logs emig-run 2>&1 | grep -q interrupted || fail "docker stop was not handled"
+  else
+    docker exec emig-run pkill -"$how" -f "^python3 -m email_migration" || fail "$how: signal not sent"
+    for _ in $(seq 1 60); do docker exec emig-run test -f /tmp/rc && break; sleep 1; done
+    docker exec emig-run test -f /tmp/rc || { docker exec emig-run ps -ef; cat sig.txt; fail "$how: the tool did not exit"; }
+    ! docker exec emig-run pgrep -f "[i]map[s]ync" >/dev/null || fail "$how: imapsync left running"
+    [ -z "$(docker exec emig-run sh -c 'ls -d /tmp/emig-* 2>/dev/null')" ] || fail "$how: password files left"
+  fi
+  expect 1 status -c big.ini -a big.csv; grep -q "error .*interrupted" out.txt || fail "$how: state not recorded"
+  echo "$how: ok"
+done
+expect 0 run -c big.ini -a big.csv
+expect 0 verify -c big.ini -a big.csv
 
 echo "== clean and secrets"
 for p in 'pw 1' 'Bob-pass-1' 'Dst-pass-' 'Sup-pass-1'; do

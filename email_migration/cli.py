@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import signal
 import sys
 
 from . import __version__, engine, imap, passwords
@@ -53,7 +54,7 @@ def emit(args, rows, text):
 
 
 def check_one(config, account):
-    row = {"account": account.key, "ok": False}
+    row = {"account": account.key, "ok": False, "needs_mb": 0, "free_mb": None}
     if not account.source_password or not account.destination_password:
         missing = "source" if not account.source_password else "destination"
         row["problem"] = ("no %s password: fill it in the account list, or use 'passwords %s'"
@@ -67,15 +68,30 @@ def check_one(config, account):
     try:
         used, room = imap.quota_kb(source), imap.quota_kb(destination)
         row.update(ok=True, folders=len(mapping))
-        if used and room and used[0] > room[1] - room[0]:
-            row.update(ok=False, problem="not enough quota: source uses %d MB, destination has %d MB free"
-                       % (used[0] // 1024, (room[1] - room[0]) // 1024))
+        if used and room:
+            row.update(needs_mb=used[0] // 1024, free_mb=(room[1] - room[0]) // 1024)
     finally:
         engine.close((source, destination))
     return row
 
 
+def check_quota(rows, accounts):
+    """Several sources may share one destination mailbox: compare their sum with its free space."""
+    needs, free = {}, {}
+    for row, account in zip(rows, accounts):
+        if row["free_mb"] is not None:
+            needs[account.destination_user] = needs.get(account.destination_user, 0) + row["needs_mb"]
+            free[account.destination_user] = row["free_mb"]
+    for row, account in zip(rows, accounts):
+        user = account.destination_user
+        if row["ok"] and user in needs and needs[user] > free[user]:
+            row.update(ok=False, problem="not enough quota: sources use %d MB, %s has %d MB free"
+                       % (needs[user], user, free[user]))
+
+
 def copy_one(config, account, state, dry):
+    if engine.STOP.is_set():
+        return {"account": account.key, "ok": False, "error": "interrupted"}
     log_dir = os.path.join(state.directory, "logs")
     if not dry:
         state.update(account.key, "copy started", status=RUNNING, error="")
@@ -100,8 +116,14 @@ def run(args, config, accounts, selected, state):
             print("%d account(s) already copied, skipped (use --all)" % len(done), file=sys.stderr)
         selected = [a for a in selected if a not in done]
     jobs = max(1, args.jobs or config.jobs)
+    # Accounts that share a destination mailbox run one after the other: in parallel they race to create
+    # the same folders. Different mailboxes run side by side.
+    groups = {}
+    for account in selected:
+        groups.setdefault(account.destination_user, []).append(account)
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        rows = list(pool.map(lambda a: copy_one(config, a, state, dry), selected))
+        done = pool.map(lambda group: [copy_one(config, a, state, dry) for a in group], list(groups.values()))
+        rows = [row for group in done for row in group]
     emit(args, rows, lambda r: "%-50s %s  transferred=%s%s" % (
         r["account"], "ok " if r["ok"] else "ERR", r.get("transferred", "-"),
         "  (would transfer %d)" % r["would_transfer"] if dry and "would_transfer" in r else ""))
@@ -140,14 +162,22 @@ def repair(args, config, selected, state):
     rows = []
     for account in selected:
         try:
-            count = engine.repair(config, account, dry=args.dry)
+            count, skipped = engine.repair(config, account, dry=args.dry)
             if not args.dry:
                 state.update(account.key, "repaired", status=COPIED, repaired=count, error="")
-            rows.append({"account": account.key, "ok": True, "messages": count})
+            rows.append({"account": account.key, "ok": True, "messages": count, "without_message_id": skipped})
         except Exception as exc:
             rows.append({"account": account.key, "ok": False, "error": str(exc)})
-    emit(args, rows, lambda r: "%-50s %s" % (r["account"], "%s %d message(s)" % (
-        "would copy" if args.dry else "copied", r["messages"]) if r["ok"] else "ERR " + r["error"]))
+    def text(r):
+        if not r["ok"]:
+            return "%-50s ERR %s" % (r["account"], r["error"])
+        note = ""
+        if r["without_message_id"]:
+            note = "; %d without Message-Id skipped, use 'run --all'" % r["without_message_id"]
+        return "%-50s %s %d message(s)%s" % (
+            r["account"], "would copy" if args.dry else "copied", r["messages"], note)
+
+    emit(args, rows, text)
     return 0 if all(r["ok"] for r in rows) else 1
 
 
@@ -173,6 +203,7 @@ def dispatch(args):
 
     if args.command == "check":
         rows = [check_one(config, a) for a in selected]
+        check_quota(rows, selected)
         emit(args, rows, lambda r: "%-50s %s" % (
             r["account"], "ok  %d folders" % r["folders"] if r["ok"] else "ERR " + r["problem"]))
         return 0 if all(r["ok"] for r in rows) else 1
@@ -204,6 +235,9 @@ def dispatch(args):
         if args.command == "passwords":
             if args.action == "generate-destination":
                 created = passwords.fill_destination(args.accounts, accounts)
+                for account in accounts:
+                    if account.destination_user in created:
+                        state.update(account.key, "destination password generated")
                 print("%d password(s) generated and saved in %s. Create the destination mailboxes with them."
                       % (len(created), args.accounts))
                 return 0
@@ -229,8 +263,17 @@ def dispatch(args):
     return 2
 
 
+def interrupt(signum, frame):
+    engine.request_stop()
+    raise KeyboardInterrupt
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
+    engine.STOP.clear()
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), interrupt)
     try:
         return dispatch(args)
     except (ConfigError, passwords.PasswordError, RuntimeError) as exc:

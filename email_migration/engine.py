@@ -6,12 +6,48 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 
 from . import folders, imap
 
 
 class MigrationError(Exception):
     pass
+
+
+STOP = threading.Event()
+_children = set()
+_guard = threading.RLock()  # re-entrant: request_stop runs inside a signal handler
+
+
+def request_stop():
+    """Stop every running imapsync; the ones still queued will not start."""
+    STOP.set()
+    with _guard:
+        running = list(_children)
+    for child in running:
+        child.terminate()
+        timer = threading.Timer(20, child.kill)
+        timer.daemon = True
+        timer.start()
+
+
+def _execute(args):
+    with _guard:
+        if STOP.is_set():
+            raise MigrationError("interrupted")
+        # own session: Ctrl-C must reach only this program (imapsync would take SIGINT as "reconnect")
+        child = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 stdin=subprocess.DEVNULL, start_new_session=True)
+        _children.add(child)
+    try:
+        output = child.communicate()[0]
+    finally:
+        with _guard:
+            _children.discard(child)
+    if STOP.is_set():
+        raise MigrationError("interrupted")
+    return child.returncode, output.decode("utf-8", "replace")
 
 
 def slug(text):
@@ -100,10 +136,9 @@ def copy(config, account, log_dir, dry=False):
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(password + "\n")
         args = command(config, account, mapping, workdir, logfile, dry)
-        done = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        code, output = _execute(args)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    output = done.stdout.decode("utf-8", "replace")
     if not os.path.exists(logfile):
         with open(logfile, "w", encoding="utf-8") as handle:
             handle.write(output)
@@ -114,7 +149,7 @@ def copy(config, account, log_dir, dry=False):
         found = re.search(pattern, output)
         if found:
             summary[label] = int(found.group(1))
-    return done.returncode, summary, logfile
+    return code, summary, logfile
 
 
 def verify(config, account):
@@ -149,13 +184,14 @@ def verify(config, account):
 
 def repair(config, account, dry=False):
     """Append to the destination what verify reports as missing, such as identical second copies of a message,
-    which imapsync treats as one. Returns the number of messages copied (or that would be)."""
+    which imapsync treats as one. Messages without Message-Id are left to imapsync (run --all), which adds one:
+    appended as they are, a later run would copy them again. Returns (copied or to be copied, skipped)."""
     source, destination, mapping = inspect(config, account)
     try:
         groups = collections.OrderedDict()
         for origin, target in mapping.items():
             groups.setdefault(target, []).append(origin)
-        copied = 0
+        copied = skipped = 0
         for target, origins in groups.items():
             present = imap.messages(destination, target) or collections.Counter()
             for origin in origins:
@@ -166,9 +202,12 @@ def repair(config, account, dry=False):
                     if present[key] > 0:
                         present[key] -= 1
                         continue
+                    if not key[0]:
+                        skipped += 1
+                        continue
                     if not dry:
                         imap.append_copy(source, destination, number, target)
                     copied += 1
-        return copied
+        return copied, skipped
     finally:
         close((source, destination))
