@@ -1,6 +1,8 @@
 # real configuration, account lists and state hold passwords and personal data
 /config.ini
 /accounts.csv
+accounts.conf
+*.previous
 accounts*.csv
 !examples/accounts.csv
 *.tmp

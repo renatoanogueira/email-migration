@@ -2,6 +2,7 @@
 
 import configparser
 import csv
+import io
 import os
 import stat
 from dataclasses import dataclass
@@ -122,14 +123,47 @@ def load_accounts(path):
 
 
 def save_accounts(path, accounts):
-    """Rewrite the CSV atomically, mode 600."""
+    """Rewrite the passwords in the CSV atomically, mode 600. Comments, extra columns and row order are kept."""
+    lines = []
+    if os.path.exists(path):
+        with open(path, newline="", encoding="utf-8-sig") as handle:
+            lines = handle.read().splitlines()
+    pending = {a.key: a for a in accounts}
+    header, output = None, []
+    for line in lines:
+        if not line.strip() or line.lstrip().startswith("#"):
+            output.append(line)
+            continue
+        cells = next(csv.reader([line]))
+        if header is None:
+            header = cells + [f for f in FIELDS if f not in cells]
+            output.append(_line(header))
+            continue
+        row = dict(zip(header, cells + [""] * (len(header) - len(cells))))
+        key = Account(row["source_user"].strip(), "", row["destination_user"].strip(), "",
+                      row["destination_folder"].strip()).key
+        account = pending.pop(key, None)
+        if account:
+            row["source_password"] = account.source_password
+            row["destination_password"] = account.destination_password
+        output.append(_line([row[name] for name in header]))
+    if header is None:
+        header = FIELDS
+        output.append(_line(header))
+    for account in pending.values():
+        output.append(_line([getattr(account, name, "") for name in header]))
     temp = path + ".tmp"
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if os.path.exists(temp):
+        os.remove(temp)
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(FIELDS)
-        for account in accounts:
-            writer.writerow([getattr(account, f) for f in FIELDS])
+        handle.write("".join(line + "\n" for line in output))
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temp, path)
+
+
+def _line(cells):
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="").writerow(cells)
+    return buffer.getvalue()

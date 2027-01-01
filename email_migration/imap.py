@@ -26,9 +26,9 @@ def connect(server, user, password):
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
     if server.security == "ssl":
-        client = imaplib.IMAP4_SSL(server.host, server.port, ssl_context=context)
+        client = imaplib.IMAP4_SSL(server.host, server.port, ssl_context=context, timeout=60)
     else:
-        client = imaplib.IMAP4(server.host, server.port)
+        client = imaplib.IMAP4(server.host, server.port, timeout=60)
         client.starttls(context)
     client.sock.settimeout(180)
     try:
@@ -137,5 +137,5 @@ def quota_kb(client):
         status, data = client.getquotaroot("INBOX")
         found = re.search(r"STORAGE (\d+) (\d+)", str(data))
         return (int(found.group(1)), int(found.group(2))) if found else None
-    except (imaplib.IMAP4.error, ValueError):
+    except (imaplib.IMAP4.error, OSError, ValueError):
         return None

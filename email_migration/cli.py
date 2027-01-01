@@ -75,11 +75,15 @@ def check_one(config, account):
     return row
 
 
-def check_quota(rows, accounts):
+def no_password(account):
+    return not account.source_password or not account.destination_password
+
+
+def check_quota(rows, accounts, state):
     """Several sources may share one destination mailbox: compare their sum with its free space."""
     needs, free = {}, {}
     for row, account in zip(rows, accounts):
-        if row["free_mb"] is not None:
+        if row["free_mb"] is not None and state.get(account.key)["status"] not in (COPIED, VERIFIED):
             needs[account.destination_user] = needs.get(account.destination_user, 0) + row["needs_mb"]
             free[account.destination_user] = row["free_mb"]
     for row, account in zip(rows, accounts):
@@ -92,6 +96,8 @@ def check_quota(rows, accounts):
 def copy_one(config, account, state, dry):
     if engine.STOP.is_set():
         return {"account": account.key, "ok": False, "error": "interrupted"}
+    if no_password(account):  # e.g. after clean: the recorded status stays as it is
+        return {"account": account.key, "ok": False, "error": "no password in the account list"}
     log_dir = os.path.join(state.directory, "logs")
     if not dry:
         state.update(account.key, "copy started", status=RUNNING, error="")
@@ -133,6 +139,9 @@ def run(args, config, accounts, selected, state):
 def verify(args, config, selected, state):
     rows = []
     for account in selected:
+        if no_password(account):
+            rows.append({"account": account.key, "ok": False, "error": "no password in the account list"})
+            continue
         try:
             result = engine.verify(config, account)
             ok = result["missing"] == 0
@@ -164,7 +173,11 @@ def repair(args, config, selected, state):
         try:
             count, skipped = engine.repair(config, account, dry=args.dry)
             if not args.dry:
-                state.update(account.key, "repaired", status=COPIED, repaired=count, error="")
+                changes = {"repaired": count}
+                # only an account already copied (or failed at verification) that is now complete becomes "copied"
+                if count and not skipped and state.get(account.key)["status"] == ERROR:
+                    changes.update(status=COPIED, error="")
+                state.update(account.key, "repaired", **changes)
             rows.append({"account": account.key, "ok": True, "messages": count, "without_message_id": skipped})
         except Exception as exc:
             rows.append({"account": account.key, "ok": False, "error": str(exc)})
@@ -203,7 +216,7 @@ def dispatch(args):
 
     if args.command == "check":
         rows = [check_one(config, a) for a in selected]
-        check_quota(rows, selected)
+        check_quota(rows, selected, state)
         emit(args, rows, lambda r: "%-50s %s" % (
             r["account"], "ok  %d folders" % r["folders"] if r["ok"] else "ERR " + r["problem"]))
         return 0 if all(r["ok"] for r in rows) else 1
@@ -234,7 +247,7 @@ def dispatch(args):
             return repair(args, config, selected, state)
         if args.command == "passwords":
             if args.action == "generate-destination":
-                created = passwords.fill_destination(args.accounts, accounts)
+                created = passwords.fill_destination(args.accounts, accounts, selected)
                 for account in accounts:
                     if account.destination_user in created:
                         state.update(account.key, "destination password generated")
@@ -273,7 +286,9 @@ def main(argv=None):
     engine.STOP.clear()
     for name in ("SIGINT", "SIGTERM", "SIGHUP"):
         if hasattr(signal, name):
-            signal.signal(getattr(signal, name), interrupt)
+            number = getattr(signal, name)
+            if signal.getsignal(number) != signal.SIG_IGN:  # keep what nohup set
+                signal.signal(number, interrupt)
     try:
         return dispatch(args)
     except (ConfigError, passwords.PasswordError, RuntimeError) as exc:

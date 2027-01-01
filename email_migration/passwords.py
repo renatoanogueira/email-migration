@@ -1,5 +1,6 @@
 """Mailbox passwords: generate the destination ones, and change the source ones on cPanel."""
 
+import csv
 import json
 import os
 import secrets
@@ -23,12 +24,13 @@ def generate(length=24):
             return value + "!7"
 
 
-def fill_destination(path, accounts):
+def fill_destination(path, accounts, selected=None):
     """Create a password for every destination mailbox that has none. Rows of the same mailbox share it."""
     known = {a.destination_user: a.destination_password for a in accounts if a.destination_password}
     created = []
+    wanted = {a.destination_user for a in (accounts if selected is None else selected)}
     for account in accounts:
-        if not account.destination_password:
+        if not account.destination_password and account.destination_user in wanted:
             if account.destination_user not in known:
                 known[account.destination_user] = generate()
                 created.append(account.destination_user)
@@ -90,6 +92,12 @@ def can_login(server, user, password):
         return False
 
 
+def keep_previous(path, user, password):
+    fd = os.open(path + ".previous", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+        csv.writer(handle).writerow([user, password])
+
+
 def record(state, rows, event):
     for account in rows:
         state.update(account.key, event)
@@ -117,6 +125,9 @@ def rotate_source(config, path, accounts, state, api, selected, echo=print):
             failures += 1
             continue
         previous = [a.source_password for a in rows]
+        old = next((p for p in previous if p), "")
+        if old:
+            keep_previous(path, user, old)  # survives an interruption in the middle of the change
         new = generate()
         for account in rows:
             account.source_password = new
@@ -133,15 +144,17 @@ def rotate_source(config, path, accounts, state, api, selected, echo=print):
             echo("%s: source password changed" % user)
             continue
         failures += 1
-        # restore the old password only when it is proven to still work
-        if previous[0] and can_login(config.source, user, previous[0]):
-            for account, old in zip(rows, previous):
-                account.source_password = old
+        # restore only when the API call failed AND the old password is proven to still work: after an accepted
+        # change the old one may keep logging in for a while (authentication cache)
+        if error and old and can_login(config.source, user, old):
+            for account, value in zip(rows, previous):
+                account.source_password = value
             save_accounts(path, accounts)
             record(state, rows, "source password not changed")
-            echo("%s: not changed%s" % (user, ": " + error if error else ""))
+            echo("%s: not changed: %s" % (user, error))
         else:
             record(state, rows, "source password change uncertain")
-            echo("%s: UNCERTAIN, neither login could be confirmed; the new password is kept in the CSV%s"
-                 % (user, " (%s)" % error if error else ""))
+            echo("%s: UNCERTAIN, the new password does not log in yet; it is kept in %s%s%s"
+                 % (user, path, ", the old one in %s.previous" % path if old else "",
+                    " (%s)" % error if error else ""))
     return failures

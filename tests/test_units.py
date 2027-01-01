@@ -52,6 +52,21 @@ class Files(unittest.TestCase):
         os.chmod(self.path, 0o644)
         self.assertRaises(ConfigError, load_accounts, self.path)
 
+    def test_save_keeps_comments_and_extra_columns(self):
+        with open(self.path, "w") as handle:
+            handle.write("source_user,source_password,destination_user,destination_password,notes\n"
+                         "# later@x,pw,later@y,pw,\n" "a@x,,a@y,,keep me\n" "b@x,,b@y,,\n")
+        os.chmod(self.path, 0o600)
+        rows = load_accounts(self.path)
+        passwords.fill_destination(self.path, rows, [rows[0]])
+        with open(self.path) as handle:
+            text = handle.read()
+        self.assertIn("# later@x,pw,later@y,pw,", text)
+        self.assertIn("keep me", text)
+        again = load_accounts(self.path)
+        self.assertTrue(again[0].destination_password)
+        self.assertEqual(again[1].destination_password, "")
+
     def test_generate_shares_password_per_mailbox(self):
         rows = [Account("a@x", "", "t@y", "", "a"), Account("b@x", "", "t@y", "", "b")]
         self.assertEqual(passwords.fill_destination(self.path, rows), ["t@y"])
@@ -119,6 +134,12 @@ class Rotation(unittest.TestCase):
             text = audit.read()
         self.assertIn("uncertain", text)
         self.assertNotIn(self.account.source_password, text)
+
+    def test_accepted_change_is_never_reverted(self):
+        self.assertEqual(self.rotate(True, False, True), 1)
+        self.assertNotEqual(load_accounts(self.path)[0].source_password, "old")
+        with open(self.path + ".previous") as backup:
+            self.assertIn("old", backup.read())
 
     def test_changes_again_after_clean(self):
         self.state.update(self.account.key, "x", source_password_changed=True)
