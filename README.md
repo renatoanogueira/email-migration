@@ -178,7 +178,7 @@ Status: `pending`, `running` (or interrupted), `error`, `copied`, `verified`. Pa
 
 #### Running with an AI agent
 
-Point the agent to [AGENTS.md](AGENTS.md): it lists the order of the commands and what needs your approval.
+Paste the prompt from [PROMPT.md](PROMPT.md) into your agent. [AGENTS.md](AGENTS.md) lists the order of the commands and what needs your approval.
 
 ---
 
@@ -370,7 +370,7 @@ Situações: `pending`, `running` (ou interrompida), `error`, `copied`, `verifie
 
 #### Rodando com um agente de IA
 
-Aponte o agente para o [AGENTS.md](AGENTS.md): ele traz a ordem dos comandos e o que precisa da sua aprovação.
+Cole no agente o prompt do [PROMPT.md](PROMPT.md). O [AGENTS.md](AGENTS.md) traz a ordem dos comandos e o que precisa da sua aprovação.
 
 ---
 

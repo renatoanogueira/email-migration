@@ -1,5 +1,7 @@
 # Instructions for AI agents
 
+Read `README.md` first: it has installation, configuration, commands and limitations.
+
 ## Operating a migration
 1. Ask the operator for what is missing; never invent hosts, accounts or passwords.
 2. Create `config.ini` and `accounts.csv` (`chmod 600`) from `examples/`, in a folder outside the repository.
